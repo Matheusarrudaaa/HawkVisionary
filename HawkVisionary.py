@@ -1,3 +1,4 @@
+import csv
 import cv2
 import math
 import os
@@ -5,6 +6,7 @@ import re
 import json
 import time
 import urllib.request
+from collections import Counter, deque
 import numpy as np
 
 try:
@@ -15,6 +17,16 @@ try:
 except ImportError:
     MEDIAPIPE_DISPONIVEL = False
 
+try:
+    import joblib
+    from sklearn.model_selection import train_test_split
+    from sklearn.neural_network import MLPClassifier
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import StandardScaler
+    SKLEARN_DISPONIVEL = True
+except ImportError:
+    SKLEARN_DISPONIVEL = False
+
 # ---------- Configurações: Reconhecimento Facial ----------
 DATA_DIR = "data"                       # pasta com as amostras de rosto
 FACE_MODEL_FILE = "lbph_classifier.yml" # modelo LBPH treinado
@@ -23,24 +35,40 @@ FACE_SIZE = (200, 200)                  # tamanho padrão dos recortes
 THRESHOLD = 70                          # menor = mais parecido; ajuste testando
 PADRAO_ARQUIVO = re.compile(r"^subject(\d+)\..+\.jpg$")
 
-# ---------- Configurações: Stick Man (MediaPipe Pose) ----------
+# ---------- Configurações: Stick Man e MLP de Poses ----------
 POSE_MODEL_FILE = "pose_landmarker_lite.task"
 POSE_MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
     "pose_landmarker_lite/float16/latest/pose_landmarker_lite.task"
 )
+POSES_CSV = "poses.csv"                 # dataset das posições salvas
+MLP_MODEL_FILE = "mlp_poses.joblib"     # modelo MLP treinado
+POSE_CONF_MIN = 0.75                    # confiança mínima (0 a 1) para exibir alerta
+JANELA_SUAVIZACAO = 10                  # nº de frames para estabilizar a predição
+
 VISIBILIDADE_MIN = 0.5
-COR_LINHA = (0, 255, 0)          # verde
-COR_ARTICULACAO = (0, 200, 255)  # amarelo-alaranjado
+COR_LINHA = (0, 255, 0)                 # verde
+COR_ARTICULACAO = (0, 200, 255)         # amarelo-alaranjado
 ESPESSURA = 4
 
 MEMBROS = [
-    (11, 13), (13, 15),           # braço esquerdo
-    (12, 14), (14, 16),           # braço direito
-    (23, 25), (25, 27), (27, 31), # perna e pé esquerdos
-    (24, 26), (26, 28), (28, 32), # perna e pé direitos
+    (11, 13), (13, 15),                 # braço esquerdo
+    (12, 14), (14, 16),                 # braço direito
+    (23, 25), (25, 27), (27, 31),       # perna e pé esquerdos
+    (24, 26), (26, 28), (28, 32),       # perna e pé direitos
 ]
 ARTICULACOES = [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28]
+
+# 13 pontos principais (x, y, z) = 39 features + 6 ângulos = 45 features
+INDICES_FEATURES = [0, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28]
+PARES_ANGULOS = [
+    (11, 13, 15),  # cotovelo esquerdo
+    (12, 14, 16),  # cotovelo direito
+    (23, 11, 13),  # ombro esquerdo
+    (24, 12, 14),  # ombro direito
+    (23, 25, 27),  # joelho esquerdo
+    (24, 26, 28),  # joelho direito
+]
 
 # ---------- Inicialização OpenCV ----------
 if not hasattr(cv2, "face"):
@@ -55,7 +83,6 @@ detector = cv2.CascadeClassifier(
 if detector.empty():
     raise IOError("Não foi possível carregar o haarcascade.")
 
-# Normalização local de contraste para reduzir o impacto de mudanças de iluminação
 clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 
 
@@ -118,7 +145,7 @@ def capturar_amostras(subject_id, n_amostras=30):
                 frame, f"Amostras: {count}/{n_amostras} (Q para cancelar)",
                 (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2
             )
-            cv2.imshow("Cadastro", frame)
+            cv2.imshow("Cadastro Facial", frame)
 
             if cv2.waitKey(100) & 0xFF == ord("q"):
                 break
@@ -164,10 +191,10 @@ def fluxo_cadastro():
     else:
         print(f"{capturadas} novas amostras adicionadas para {pessoas[str(subject_id)]}.")
 
-    treinar()
+    treinar_facial()
 
 
-def treinar():
+def treinar_facial():
     """Treina o LBPH com todas as amostras válidas da pasta data."""
     if not os.path.isdir(DATA_DIR):
         print(f"Pasta '{DATA_DIR}' não encontrada.")
@@ -196,10 +223,10 @@ def treinar():
     recognizer = cv2.face.LBPHFaceRecognizer_create()
     recognizer.train(faces, np.array(ids))
     recognizer.write(FACE_MODEL_FILE)
-    print(f"Modelo treinado com {len(faces)} amostras.")
+    print(f"Modelo facial treinado com {len(faces)} amostras.")
 
 
-# ---------- Stick Man ----------
+# ---------- Stick Man e Extração de Features ----------
 
 def garantir_modelo_pose():
     """Baixa o modelo Pose Landmarker se ele ainda não existir na pasta."""
@@ -207,6 +234,66 @@ def garantir_modelo_pose():
         print("Baixando modelo de pose (~6 MB)...")
         urllib.request.urlretrieve(POSE_MODEL_URL, POSE_MODEL_FILE)
         print("Download concluído.")
+
+
+def criar_landmarker():
+    garantir_modelo_pose()
+    options = vision.PoseLandmarkerOptions(
+        base_options=mp_python.BaseOptions(model_asset_path=POSE_MODEL_FILE),
+        running_mode=vision.RunningMode.VIDEO,
+        num_poses=1,
+        min_pose_detection_confidence=0.5,
+        min_pose_presence_confidence=0.5,
+        min_tracking_confidence=0.5,
+    )
+    return vision.PoseLandmarker.create_from_options(options)
+
+
+def calcular_angulo_3d(a, b, c):
+    """Calcula o ângulo (em graus) formado pelos pontos 3D a-b-c no vértice b."""
+    ba = a - b
+    bc = c - b
+    norm_ba = np.linalg.norm(ba)
+    norm_bc = np.linalg.norm(bc)
+    if norm_ba < 1e-6 or norm_bc < 1e-6:
+        return 0.0
+    cos_ang = np.clip(np.dot(ba, bc) / (norm_ba * norm_bc), -1.0, 1.0)
+    return math.degrees(math.acos(cos_ang))
+
+
+def extrair_features_pose(world_landmarks):
+    """
+    Converte pose_world_landmarks (3D) em um vetor fixo de 45 números:
+    - 13 articulações (x, y, z) centralizadas no quadril e normalizadas pela escala do tronco
+    - 6 ângulos das principais articulações (cotovelos, ombros e joelhos)
+    """
+    pts = {
+        idx: np.array(
+            [world_landmarks[idx].x, world_landmarks[idx].y, world_landmarks[idx].z],
+            dtype=np.float32,
+        )
+        for idx in INDICES_FEATURES
+    }
+
+    centro_quadril = (pts[23] + pts[24]) / 2.0
+    centro_ombros = (pts[11] + pts[12]) / 2.0
+
+    # Normaliza pelo tamanho do tronco ou largura dos ombros para ser invariante à estatura
+    escala = max(
+        float(np.linalg.norm(centro_ombros - centro_quadril)),
+        float(np.linalg.norm(pts[11] - pts[12])),
+        1e-4,
+    )
+
+    features = []
+    for idx in INDICES_FEATURES:
+        rel = (pts[idx] - centro_quadril) / escala
+        features.extend(rel.tolist())
+
+    for a, b, c in PARES_ANGULOS:
+        features.append(calcular_angulo_3d(pts[a], pts[b], pts[c]))
+
+    return features
 
 
 def desenhar_stickman(tela, landmarks):
@@ -272,10 +359,173 @@ def desenhar_stickman(tela, landmarks):
             cv2.circle(tela, p, 6, COR_ARTICULACAO, -1, cv2.LINE_AA)
 
 
-# ---------- Execução em Tempo Real (Facial, Stick Man ou Ambos) ----------
+# ---------- Cadastro de Poses e Treino do MLP ----------
 
-def executar_rastreamento(usar_rosto=True, usar_stickman=True):
-    """Executa reconhecimento facial, stick man ou ambos simultaneamente."""
+def salvar_amostras_pose(classe, amostras):
+    """Adiciona amostras ao arquivo poses.csv (cria cabeçalho se for novo)."""
+    arquivo_novo = not os.path.exists(POSES_CSV) or os.path.getsize(POSES_CSV) == 0
+    n_features = len(amostras[0])
+
+    with open(POSES_CSV, "a", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        if arquivo_novo:
+            writer.writerow(["classe"] + [f"f{i}" for i in range(n_features)])
+        for vetor in amostras:
+            writer.writerow([classe] + [round(v, 5) for v in vetor])
+
+
+def fluxo_cadastro_pose(n_amostras=60, espera_inicial=3):
+    """Captura amostras de uma posição corporal e salva no poses.csv."""
+    if not MEDIAPIPE_DISPONIVEL:
+        print("Erro: 'mediapipe' não instalado. Rode: pip install mediapipe")
+        return
+
+    print("\nDica: cadastre sempre a classe 'normal' além das poses de alerta (ex: 'rendicao', 'mira').")
+    classe = input("Nome da posição: ").strip().lower()
+    if not classe:
+        print("O nome da posição não pode ser vazio.")
+        return
+
+    landmarker = criar_landmarker()
+    cam = cv2.VideoCapture(0)
+    if not cam.isOpened():
+        print("Erro: não foi possível abrir a webcam.")
+        landmarker.close()
+        return
+
+    amostras = []
+    ultimo_ts = 0
+    inicio = time.monotonic()
+    ultima_captura = 0.0
+
+    try:
+        while len(amostras) < n_amostras:
+            ret, frame = cam.read()
+            if not ret:
+                print("Erro ao ler frame da webcam.")
+                break
+
+            agora = time.monotonic()
+            decorrido = agora - inicio
+
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+            ts_ms = max(int(agora * 1000), ultimo_ts + 1)
+            ultimo_ts = ts_ms
+
+            resultado = landmarker.detect_for_video(mp_image, ts_ms)
+
+            if resultado.pose_landmarks:
+                desenhar_stickman(frame, resultado.pose_landmarks[0])
+
+            if decorrido < espera_inicial:
+                restante = math.ceil(espera_inicial - decorrido)
+                cv2.putText(
+                    frame, f"Prepare a pose '{classe}' em {restante}s...",
+                    (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255), 2, cv2.LINE_AA
+                )
+            else:
+                # Captura ~10 amostras por segundo para gerar leve variação natural
+                if resultado.pose_world_landmarks and (agora - ultima_captura) >= 0.1:
+                    vetor = extrair_features_pose(resultado.pose_world_landmarks[0])
+                    amostras.append(vetor)
+                    ultima_captura = agora
+
+                cv2.putText(
+                    frame, f"Gravando '{classe}': {len(amostras)}/{n_amostras} (Q para cancelar)",
+                    (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 0), 2, cv2.LINE_AA
+                )
+
+            cv2.imshow("Cadastro de Posicao", frame)
+            if cv2.waitKey(1) & 0xFF == ord("q"):
+                break
+    finally:
+        landmarker.close()
+        cam.release()
+        cv2.destroyAllWindows()
+
+    if not amostras:
+        print("Nenhuma amostra de pose capturada.")
+        return
+
+    salvar_amostras_pose(classe, amostras)
+    print(f"{len(amostras)} amostras da posição '{classe}' salvas em '{POSES_CSV}'.")
+
+    if SKLEARN_DISPONIVEL:
+        treinar_mlp()
+    else:
+        print("Instale 'scikit-learn' (pip install scikit-learn) para treinar o MLP.")
+
+
+def treinar_mlp():
+    """Treina um MLP (StandardScaler + MLPClassifier) com as poses salvas em poses.csv."""
+    if not SKLEARN_DISPONIVEL:
+        print("Erro: 'scikit-learn' não instalado. Rode: pip install scikit-learn")
+        return
+
+    if not os.path.exists(POSES_CSV):
+        print(f"Arquivo '{POSES_CSV}' não encontrado. Cadastre posições primeiro.")
+        return
+
+    X, y = [], []
+    with open(POSES_CSV, "r", encoding="utf-8") as f:
+        reader = csv.reader(f)
+        next(reader, None)  # pula cabeçalho
+        for linha in reader:
+            if len(linha) < 2:
+                continue
+            y.append(linha[0])
+            X.append([float(v) for v in linha[1:]])
+
+    if not X:
+        print("Nenhuma amostra encontrada no arquivo de poses.")
+        return
+
+    contagem = Counter(y)
+    print("\nResumo do dataset de poses:")
+    for cls, qtd in sorted(contagem.items()):
+        print(f"  - {cls}: {qtd} amostras")
+
+    if len(contagem) < 2:
+        print("Cadastre pelo menos 2 posições diferentes (ex: 'normal' e 'rendicao') para treinar o MLP.")
+        return
+
+    X_np = np.array(X, dtype=np.float32)
+    y_np = np.array(y)
+
+    def novo_pipeline():
+        return Pipeline([
+            ("scaler", StandardScaler()),
+            ("mlp", MLPClassifier(
+                hidden_layer_sizes=(64, 32),
+                activation="relu",
+                alpha=0.001,
+                max_iter=500,
+                random_state=42,
+            )),
+        ])
+
+    # Avalia em 20% dos dados se cada classe tiver amostras suficientes
+    if min(contagem.values()) >= 5:
+        X_treino, X_teste, y_treino, y_teste = train_test_split(
+            X_np, y_np, test_size=0.2, stratify=y_np, random_state=42
+        )
+        avaliador = novo_pipeline()
+        avaliador.fit(X_treino, y_treino)
+        acc = avaliador.score(X_teste, y_teste) * 100
+        print(f"Acurácia do MLP no conjunto de teste: {acc:.1f}%")
+
+    # Treina o modelo final com 100% das amostras e salva em disco
+    modelo = novo_pipeline()
+    modelo.fit(X_np, y_np)
+    joblib.dump(modelo, MLP_MODEL_FILE)
+    print(f"Modelo MLP salvo em '{MLP_MODEL_FILE}' ({len(X_np)} amostras no total).")
+
+
+# ---------- Execução em Tempo Real (Facial, Stick Man e MLP) ----------
+
+def executar_rastreamento(usar_rosto=True, usar_stickman=True, usar_mlp=True):
+    """Executa reconhecimento facial, stick man e classificação de pose via MLP."""
     recognizer = None
     pessoas = {}
     if usar_rosto:
@@ -287,20 +537,19 @@ def executar_rastreamento(usar_rosto=True, usar_stickman=True):
         recognizer.read(FACE_MODEL_FILE)
 
     landmarker = None
+    modelo_mlp = None
     if usar_stickman:
         if not MEDIAPIPE_DISPONIVEL:
-            print("Erro: biblioteca 'mediapipe' não instalada. Rode: pip install mediapipe")
+            print("Erro: 'mediapipe' não instalado. Rode: pip install mediapipe")
             return
-        garantir_modelo_pose()
-        options = vision.PoseLandmarkerOptions(
-            base_options=mp_python.BaseOptions(model_asset_path=POSE_MODEL_FILE),
-            running_mode=vision.RunningMode.VIDEO,
-            num_poses=1,
-            min_pose_detection_confidence=0.5,
-            min_pose_presence_confidence=0.5,
-            min_tracking_confidence=0.5,
-        )
-        landmarker = vision.PoseLandmarker.create_from_options(options)
+        landmarker = criar_landmarker()
+
+        if usar_mlp:
+            if SKLEARN_DISPONIVEL and os.path.exists(MLP_MODEL_FILE):
+                modelo_mlp = joblib.load(MLP_MODEL_FILE)
+                print(f"MLP carregado. Posições conhecidas: {', '.join(modelo_mlp.classes_)}")
+            else:
+                print("Aviso: modelo MLP não encontrado. Rodando apenas o Stick Man.")
 
     cam = cv2.VideoCapture(0)
     if not cam.isOpened():
@@ -311,13 +560,16 @@ def executar_rastreamento(usar_rosto=True, usar_stickman=True):
 
     fundo_preto = False
     ultimo_ts = 0
+    historico_probs = deque(maxlen=JANELA_SUAVIZACAO)
 
-    if usar_rosto and usar_stickman:
-        titulo = "Reconhecimento Facial + Stick Man"
-    elif usar_rosto:
-        titulo = "Reconhecimento Facial"
-    else:
-        titulo = "Stick Man"
+    partes = []
+    if usar_rosto:
+        partes.append("Facial")
+    if usar_stickman:
+        partes.append("Stick Man")
+    if modelo_mlp is not None:
+        partes.append("MLP")
+    titulo = " + ".join(partes)
 
     try:
         while True:
@@ -328,7 +580,7 @@ def executar_rastreamento(usar_rosto=True, usar_stickman=True):
 
             tela = np.zeros_like(frame) if (fundo_preto and usar_stickman) else frame.copy()
 
-            # 1) Rastreamento do corpo (Stick Man)
+            # 1) Rastreamento do corpo (Stick Man) + Classificação MLP
             if usar_stickman and landmarker is not None:
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
@@ -338,6 +590,32 @@ def executar_rastreamento(usar_rosto=True, usar_stickman=True):
                 resultado = landmarker.detect_for_video(mp_image, ts_ms)
                 if resultado.pose_landmarks:
                     desenhar_stickman(tela, resultado.pose_landmarks[0])
+
+                    if modelo_mlp is not None and resultado.pose_world_landmarks:
+                        vetor = extrair_features_pose(resultado.pose_world_landmarks[0])
+                        probs = modelo_mlp.predict_proba([vetor])[0]
+                        historico_probs.append(probs)
+
+                        media_probs = np.mean(historico_probs, axis=0)
+                        idx_max = int(np.argmax(media_probs))
+                        classe_pred = modelo_mlp.classes_[idx_max]
+                        conf_pose = float(media_probs[idx_max])
+
+                        if conf_pose >= POSE_CONF_MIN:
+                            eh_alerta = classe_pred != "normal"
+                            cor_pose = (0, 0, 255) if eh_alerta else (0, 255, 0)
+                            prefixo = "ALERTA: " if eh_alerta else "Pose: "
+                            texto_pose = f"{prefixo}{classe_pred.upper()} ({conf_pose * 100:.0f}%)"
+                        else:
+                            cor_pose = (200, 200, 200)
+                            texto_pose = f"Pose: indefinida ({conf_pose * 100:.0f}%)"
+
+                        cv2.putText(
+                            tela, texto_pose, (10, 65),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.85, cor_pose, 2, cv2.LINE_AA
+                        )
+                else:
+                    historico_probs.clear()
 
             # 2) Reconhecimento facial
             if usar_rosto and recognizer is not None:
@@ -387,22 +665,28 @@ def executar_rastreamento(usar_rosto=True, usar_stickman=True):
 
 def menu():
     while True:
-        print("\n1 - Cadastrar pessoa")
-        print("2 - Reconhecimento facial + Stick Man (juntos)")
-        print("3 - Apenas reconhecimento facial")
-        print("4 - Apenas Stick Man")
-        print("5 - Sair")
-        escolha = input("Escolha uma opção (1 a 5): ").strip()
+        print("\n1 - Cadastrar pessoa (rosto)")
+        print("2 - Cadastrar posição do corpo (para MLP)")
+        print("3 - Retreinar MLP de posições")
+        print("4 - Facial + Stick Man + MLP (tudo junto)")
+        print("5 - Apenas reconhecimento facial")
+        print("6 - Apenas Stick Man + MLP")
+        print("7 - Sair")
+        escolha = input("Escolha uma opção (1 a 7): ").strip()
 
         if escolha == "1":
             fluxo_cadastro()
         elif escolha == "2":
-            executar_rastreamento(usar_rosto=True, usar_stickman=True)
+            fluxo_cadastro_pose()
         elif escolha == "3":
-            executar_rastreamento(usar_rosto=True, usar_stickman=False)
+            treinar_mlp()
         elif escolha == "4":
-            executar_rastreamento(usar_rosto=False, usar_stickman=True)
+            executar_rastreamento(usar_rosto=True, usar_stickman=True, usar_mlp=True)
         elif escolha == "5":
+            executar_rastreamento(usar_rosto=True, usar_stickman=False, usar_mlp=False)
+        elif escolha == "6":
+            executar_rastreamento(usar_rosto=False, usar_stickman=True, usar_mlp=True)
+        elif escolha == "7":
             break
         else:
             print("Opção inválida.")
