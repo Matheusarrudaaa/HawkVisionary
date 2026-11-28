@@ -7,7 +7,7 @@ import numpy as np
 
 DATA_DIR = "data"                  # pasta com as amostras de rosto
 MODEL_FILE = "lbph_classifier.yml" # modelo treinado
-NOMES_FILE = "pessoas.json"        # arquivo com id -> nome
+NOMES_FILE = "pessoas.json"        # ficheiro com id -> nome
 FACE_SIZE = (200, 200)             # tamanho padrão dos recortes
 THRESHOLD = 70                     # menor = mais parecido; ajuste testando
 PADRAO_ARQUIVO = re.compile(r"^subject(\d+)\..+\.jpg$")
@@ -24,17 +24,17 @@ detector = cv2.CascadeClassifier(
 if detector.empty():
     raise IOError("Não foi possível carregar o haarcascade.")
 
-# Normalização local de contraste para reduzir impacto de mudanças de iluminação
+# Normalização local de contraste para reduzir o impacto de mudanças de iluminação
 clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 
 
 def preprocessar_rosto(cinza, x, y, w, h):
-    """Recorta, redimensiona e equaliza iluminação do rosto."""
+    """Recorta, redimensiona e equaliza a iluminação do rosto."""
     rosto = cv2.resize(cinza[y:y+h, x:x+w], FACE_SIZE)
     return clahe.apply(rosto)
 
 
-# ---------- Arquivo de pessoas (id -> nome) ----------
+# ---------- Ficheiro de pessoas (id -> nome) ----------
 
 def carregar_pessoas():
     if os.path.exists(NOMES_FILE):
@@ -52,10 +52,10 @@ def novo_id(pessoas):
     return max((int(k) for k in pessoas), default=0) + 1
 
 
-# ---------- Cadastro ----------
+# ---------- Registo / Cadastro ----------
 
 def capturar_amostras(subject_id, n_amostras=30):
-    """Captura amostras do rosto da pessoa pela webcam e retorna o total salvo."""
+    """Captura amostras do rosto da pessoa pela webcam e devolve o total guardado."""
     cam = cv2.VideoCapture(0)
     if not cam.isOpened():
         print("Erro: não foi possível abrir a webcam.")
@@ -106,7 +106,7 @@ def fluxo_cadastro():
         print("O nome não pode ser vazio.")
         return
 
-    # Busca ignorando maiúsculas/minúsculas para evitar IDs duplicados
+    # Pesquisa ignorando maiúsculas/minúsculas para evitar IDs duplicados
     subject_id = next(
         (int(k) for k, v in pessoas.items() if v.casefold() == nome.casefold()),
         None,
@@ -115,17 +115,17 @@ def fluxo_cadastro():
 
     if eh_novo:
         subject_id = novo_id(pessoas)
-        print(f"Iniciando cadastro de {nome} (id {subject_id})...")
+        print(f"A iniciar registo de {nome} (id {subject_id})...")
     else:
         nome_existente = pessoas[str(subject_id)]
         print(
-            f"{nome_existente} já está cadastrado(a) com o id {subject_id}. "
-            "Novas amostras serão adicionadas."
+            f"{nome_existente} já estava registado(a) com o id {subject_id}. "
+            "Serão adicionadas novas amostras."
         )
 
     capturadas = capturar_amostras(subject_id, n_amostras=30)
     if capturadas == 0:
-        print("Nenhuma amostra capturada. Cadastro cancelado.")
+        print("Nenhuma amostra capturada. Registo cancelado.")
         return
 
     if eh_novo:
@@ -177,7 +177,7 @@ def treinar():
 def reconhecer():
     """Reconhece rostos em tempo real pela webcam."""
     if not os.path.exists(MODEL_FILE):
-        print("Modelo não encontrado. Cadastre uma pessoa primeiro.")
+        print("Modelo não encontrado. Registe uma pessoa primeiro.")
         return
 
     cam = cv2.VideoCapture(0)
